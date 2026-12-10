@@ -2,8 +2,16 @@ package com.nua.assistant.presence.companion
 
 import com.nua.assistant.localapi.localApiRequestCanonicalBytes
 import com.nua.assistant.localapi.localApiRequestDigestBytes
+import java.net.URI
 import java.security.SecureRandom
 import java.util.Base64
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 /**
  * Wire-format helpers for the companion node's HTTP API
@@ -25,13 +33,23 @@ object CompanionSecurity {
     }
 
     /** Matches Python's `json.dumps(value, separators=(",", ":"), sort_keys=True)` for a
-     * flat string-valued map -- the only payload shape this companion client needs. */
+     * flat string-valued map -- a thin convenience over the general [compactJson]
+     * below for the simple, flat payloads this companion client's own typed calls use. */
     fun compactJson(payload: Map<String, String>): String {
-        return payload.entries
-            .sortedBy { it.key }
-            .joinToString(",", prefix = "{", postfix = "}") { (key, value) ->
-                "${jsonQuote(key)}:${jsonQuote(value)}"
-            }
+        return compactJson(buildJsonObject { payload.forEach { (key, value) -> put(key, value) } })
+    }
+
+    /** General canonical-JSON-string form of an arbitrary [JsonElement]: sorted object
+     * keys, no extra whitespace, every non-printable-ASCII character escaped. This is
+     * the single implementation behind every signed companion/Presence request --
+     * [com.nua.assistant.presence.PresencePairingClient]'s own `signedPost` included --
+     * rather than each call site canonicalizing payloads its own way. */
+    fun compactJson(element: JsonElement): String = when (element) {
+        is JsonObject -> element.entries.sortedBy { it.key }
+            .joinToString(",", prefix = "{", postfix = "}") { (key, value) -> "${jsonQuote(key)}:${compactJson(value)}" }
+        is JsonArray -> element.joinToString(",", prefix = "[", postfix = "]") { compactJson(it) }
+        is JsonNull -> "null"
+        is JsonPrimitive -> if (element.isString) jsonQuote(element.content) else element.content
     }
 
     /** Matches Python's `json.dumps`'s default `ensure_ascii=True`: every character
@@ -104,4 +122,28 @@ object CompanionSecurity {
     fun isWithinClockSkew(timestampMillis: Long, nowMillis: Long = nowMillis()): Boolean {
         return kotlin.math.abs(nowMillis - timestampMillis) <= MAX_CLOCK_SKEW_MILLIS
     }
+
+    /** A loopback companion may be reached over plain HTTP (it never leaves the device);
+     * anything else must be HTTPS with an owner-approved certificate pin, matching
+     * [com.nua.assistant.presence.PresencePairingClient]'s own pairing/signedPost
+     * transport policy. Used here too so a companion-paired connector or typed client
+     * can never silently reach a remote companion this policy would have refused. */
+    fun validatePresenceEndpoint(baseUrl: String, tlsPinSha256: String?): PresenceEndpointValidation {
+        val uri = runCatching { URI(baseUrl) }.getOrNull()
+            ?: return PresenceEndpointValidation(false, reason = "invalid endpoint")
+        val host = uri.host?.lowercase() ?: return PresenceEndpointValidation(false, reason = "host required")
+        val local = host in setOf("localhost", "127.0.0.1", "::1")
+        if (local && uri.scheme == "http") return PresenceEndpointValidation(true, local = true)
+        if (uri.scheme != "https") return PresenceEndpointValidation(false, reason = "non-local Presence requires HTTPS")
+        if (!local && tlsPinSha256.isNullOrBlank()) {
+            return PresenceEndpointValidation(false, reason = "non-local Presence requires certificate pin")
+        }
+        return PresenceEndpointValidation(true, local = local)
+    }
 }
+
+data class PresenceEndpointValidation(
+    val allowed: Boolean,
+    val local: Boolean = false,
+    val reason: String? = null,
+)
