@@ -5,6 +5,8 @@ import android.util.Base64
 import com.nua.assistant.localapi.LocalApiRequestMeta
 import com.nua.assistant.localapi.NUA_LOCAL_API_VERSION
 import com.nua.assistant.localapi.localApiRequestDigestBytes
+import com.nua.assistant.presence.companion.CompanionSecurity
+import com.nua.assistant.presence.companion.PresenceEndpointValidation
 import com.nua.assistant.presence.protocol.DeviceIdentity
 import com.nua.assistant.presence.protocol.PairingChallenge
 import com.nua.assistant.presence.protocol.PresenceState
@@ -23,9 +25,7 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import okhttp3.CertificatePinner
 import okhttp3.MediaType.Companion.toMediaType
@@ -58,39 +58,6 @@ sealed interface PairingResult {
     data class Refused(val reason: String) : PairingResult
 }
 
-data class PresenceEndpointValidation(
-    val allowed: Boolean,
-    val local: Boolean = false,
-    val reason: String? = null,
-)
-
-fun validatePresenceEndpoint(baseUrl: String, tlsPinSha256: String?): PresenceEndpointValidation {
-    val uri = runCatching { URI(baseUrl) }.getOrNull()
-        ?: return PresenceEndpointValidation(false, reason = "invalid endpoint")
-    val host = uri.host?.lowercase() ?: return PresenceEndpointValidation(false, reason = "host required")
-    val local = host in setOf("localhost", "127.0.0.1", "::1")
-    if (local && uri.scheme == "http") return PresenceEndpointValidation(true, local = true)
-    if (uri.scheme != "https") return PresenceEndpointValidation(false, reason = "non-local Presence requires HTTPS")
-    if (!local && tlsPinSha256.isNullOrBlank()) {
-        return PresenceEndpointValidation(false, reason = "non-local Presence requires certificate pin")
-    }
-    return PresenceEndpointValidation(true, local = local)
-}
-
-fun canonicalJson(element: JsonElement): String = when (element) {
-    is JsonObject -> element.entries.sortedBy { it.key }.joinToString(
-        prefix = "{",
-        postfix = "}",
-        separator = ",",
-    ) { (key, value) -> Json.encodeToString(key) + ":" + canonicalJson(value) }
-    is kotlinx.serialization.json.JsonArray -> element.joinToString(
-        prefix = "[",
-        postfix = "]",
-        separator = ",",
-    ) { canonicalJson(it) }
-    else -> element.toString()
-}
-
 @Singleton
 class PresencePairingClient @Inject constructor(
     private val baseClient: OkHttpClient,
@@ -102,7 +69,7 @@ class PresencePairingClient @Inject constructor(
         tlsPinSha256: String?,
         ownerLabel: String = Build.MODEL,
     ): PairingResult = withContext(Dispatchers.IO) {
-        val endpoint = validatePresenceEndpoint(baseUrl, tlsPinSha256)
+        val endpoint = CompanionSecurity.validatePresenceEndpoint(baseUrl, tlsPinSha256)
         if (!endpoint.allowed) return@withContext PairingResult.Refused(endpoint.reason ?: "endpoint refused")
         val client = clientFor(baseUrl, tlsPinSha256)
         val challengeBytes = ByteArray(32).also(SecureRandom()::nextBytes)
@@ -166,7 +133,7 @@ class PresencePairingClient @Inject constructor(
         baseUrl: String,
         tlsPinSha256: String?,
     ): PresenceState? = withContext(Dispatchers.IO) {
-        val endpoint = validatePresenceEndpoint(baseUrl, tlsPinSha256)
+        val endpoint = CompanionSecurity.validatePresenceEndpoint(baseUrl, tlsPinSha256)
         if (!endpoint.allowed) return@withContext null
         val request = Request.Builder().url(baseUrl.trimEnd('/') + "/presence").get().build()
         runCatching {
@@ -184,10 +151,10 @@ class PresencePairingClient @Inject constructor(
         operation: String,
         payload: JsonElement,
     ): String? = withContext(Dispatchers.IO) {
-        val endpoint = validatePresenceEndpoint(baseUrl, tlsPinSha256)
+        val endpoint = CompanionSecurity.validatePresenceEndpoint(baseUrl, tlsPinSha256)
         if (!endpoint.allowed) return@withContext null
         val identity = identityStore.identity()
-        val payloadJson = canonicalJson(payload)
+        val payloadJson = CompanionSecurity.compactJson(payload)
         val unsignedMeta = LocalApiRequestMeta(
             requestId = UUID.randomUUID().toString(),
             clientId = identity.deviceId,
@@ -226,7 +193,7 @@ class PresencePairingClient @Inject constructor(
     }
 
     private fun clientFor(baseUrl: String, pin: String?): OkHttpClient {
-        val validation = validatePresenceEndpoint(baseUrl, pin)
+        val validation = CompanionSecurity.validatePresenceEndpoint(baseUrl, pin)
         val builder = baseClient.newBuilder()
             .followRedirects(false)
             .followSslRedirects(false)
